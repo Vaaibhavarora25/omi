@@ -4937,8 +4937,8 @@ class MemoryService:
                     status_code=503,
                     detail="Conversation memory replacement receipt cleanup unavailable",
                 ) from exc
-        self._invalidate_prompt_cache(uid)
-        return result
+        if not (historical_ids and cascade_sources):
+            self._invalidate_prompt_cache(uid)
 
     def replace_conversation_memories(
         self,

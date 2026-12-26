@@ -637,14 +637,40 @@ def _strip_conversation_evidence_from_item(
     commit_id: str,
     commit_sequence: int,
     account_generation: int,
+    reparent_to: Optional[str] = None,
+) -> MemoryItem:
+    updates: Dict[str, Any] = {
+        "evidence": remaining_evidence,
+        "content_hash": memory_content_hash(
+            content=item.content or "",
+            evidence_ids=[ev.evidence_id for ev in remaining_evidence],
+        ),
+        "updated_at": max(now, item.updated_at),
+        "version": item.version + 1,
+        "item_revision": item.item_revision + 1,
+        "ledger_commit_id": commit_id,
+        "ledger_sequence": commit_sequence,
+        "account_generation": account_generation,
+    }
+    if reparent_to is not None:
+        updates["canonical_memory_id"] = reparent_to
+        updates["superseded_by"] = reparent_to
+    return item.model_copy(update=updates)
+
+
+def _reparent_superseded_item(
+    item: MemoryItem,
+    *,
+    target_id: str,
+    now: datetime,
+    commit_id: str,
+    commit_sequence: int,
+    account_generation: int,
 ) -> MemoryItem:
     return item.model_copy(
         update={
-            "evidence": remaining_evidence,
-            "content_hash": memory_content_hash(
-                content=item.content or "",
-                evidence_ids=[ev.evidence_id for ev in remaining_evidence],
-            ),
+            "canonical_memory_id": target_id,
+            "superseded_by": target_id,
             "updated_at": max(now, item.updated_at),
             "version": item.version + 1,
             "item_revision": item.item_revision + 1,
@@ -2063,6 +2089,8 @@ def _replace_conversation_source_firestore_transaction(
     kept_ids: set[str] = set()
     reactivated_source_ids: set[str] = set()
     reactivated_non_source_ids: set[str] = set()
+    reparent_target: Dict[str, str] = {}
+    dead_desc_agent_ev_by_item: Dict[str, set[str]] = {}
     if not writes:
         other_cids = {
             cid
@@ -2097,38 +2125,76 @@ def _replace_conversation_source_firestore_transaction(
                 if parent in all_items:
                     children_of.setdefault(parent, []).append(mid)
 
-        def _survives_empty_deletion(mid: str) -> bool:
-            if mid not in authoritative_by_id:
-                if _reactivation_source_deleted(all_items[mid], deleted_other_conversation_ids):
-                    return False
-                living_convs, user_ev_ids = _independent_evidence_support(
-                    evidence_by_id[mid],
-                    deleted_conversation_ids=deleted_other_conversation_ids,
-                )
-                return bool(living_convs or user_ev_ids)
-            kids = children_of.get(mid, [])
-            if len(kids) >= 2:
-                # Merged text combines wording from multiple facts; remove it
-                # as soon as one of its sources is deleted.
-                return False
-            if len(kids) == 1:
-                inherited_ids = {ev.evidence_id for ev in evidence_by_id[kids[0]]}
-                candidate_ev = [
-                    ev
-                    for ev in evidence_by_id[mid]
-                    if ev.evidence_id not in inherited_ids and not _evidence_from_conversation(ev, conversation_id)
-                ]
-            else:
-                candidate_ev = [
-                    ev for ev in evidence_by_id[mid] if not _evidence_from_conversation(ev, conversation_id)
-                ]
-            rem_convs, rem_user_ev_ids = _independent_evidence_support(
-                candidate_ev,
-                deleted_conversation_ids=deleted_other_conversation_ids,
-            )
-            return bool(rem_convs or rem_user_ev_ids)
+        def _descendant_ids(root_id: str) -> set[str]:
+            seen: set[str] = set()
+            desc_stack = list(children_of.get(root_id, []))
+            while desc_stack:
+                desc_id = desc_stack.pop()
+                if desc_id == root_id or desc_id in seen:
+                    continue
+                seen.add(desc_id)
+                desc_stack.extend(children_of.get(desc_id, []))
+            return seen
 
-        survives = {mid: _survives_empty_deletion(mid) for mid in all_items}
+        survives_cache: Dict[str, bool] = {}
+        visiting_survives: set[str] = set()
+
+        def _survives_empty_deletion(mid: str) -> bool:
+            if mid in survives_cache:
+                return survives_cache[mid]
+            if mid in visiting_survives:
+                return False
+            visiting_survives.add(mid)
+            try:
+                if mid not in authoritative_by_id:
+                    if _reactivation_source_deleted(all_items[mid], deleted_other_conversation_ids):
+                        result_survives = False
+                    else:
+                        living_convs, user_ev_ids = _independent_evidence_support(
+                            evidence_by_id[mid],
+                            deleted_conversation_ids=deleted_other_conversation_ids,
+                        )
+                        result_survives = bool(living_convs or user_ev_ids)
+                else:
+                    kids = children_of.get(mid, [])
+                    descendants = _descendant_ids(mid) if kids else set()
+                    if descendants:
+                        inherited_ids = {ev.evidence_id for d in descendants for ev in evidence_by_id[d]}
+                        candidate_ev = [
+                            ev
+                            for ev in evidence_by_id[mid]
+                            if ev.evidence_id not in inherited_ids
+                            and not _evidence_from_conversation(ev, conversation_id)
+                        ]
+                    else:
+                        candidate_ev = [
+                            ev for ev in evidence_by_id[mid] if not _evidence_from_conversation(ev, conversation_id)
+                        ]
+                    rem_convs, rem_user_ev_ids = _independent_evidence_support(
+                        candidate_ev,
+                        deleted_conversation_ids=deleted_other_conversation_ids,
+                    )
+                    if rem_user_ev_ids:
+                        result_survives = True
+                    elif len(kids) >= 2 and any(not _survives_empty_deletion(k) for k in kids):
+                        # Merged text combines wording from multiple facts; remove it
+                        # when a child dies unless it carries independent living
+                        # evidence from a conversation outside its descendants.
+                        desc_convs = {
+                            cid
+                            for d in descendants
+                            for ev in evidence_by_id[d]
+                            if (cid := _evidence_conversation_id(ev))
+                        }
+                        result_survives = bool(rem_convs - desc_convs)
+                    else:
+                        result_survives = bool(rem_convs)
+                survives_cache[mid] = result_survives
+                return result_survives
+            finally:
+                visiting_survives.discard(mid)
+
+        survives = {mid: _survives_empty_deletion(mid) for mid in sorted(all_items)}
         reactivate_ids: set[str] = set()
         visited_exposed: set[str] = set()
         stack: List[str] = []
@@ -2148,6 +2214,75 @@ def _replace_conversation_source_firestore_transaction(
         reactivated_source_ids = reactivate_ids & set(authoritative_by_id)
         reactivated_non_source_ids = reactivate_ids & set(authoritative_reactivation_by_id)
         kept_ids = {mid for mid in authoritative_by_id if survives[mid] and mid not in reactivated_source_ids}
+
+        # Re-parent surviving superseded rows whose direct parent is going away
+        # so later deletions of the surviving ancestor can still restore them.
+        for mid, item in sorted(all_items.items()):
+            if item.status != MemoryItemStatus.superseded or not survives[mid] or mid in reactivate_ids:
+                continue
+            direct_parent = _canonical_target_id(item)
+            if not direct_parent:
+                continue
+            visited_up: set[str] = {mid}
+            cur = direct_parent
+            nearest_survivor: Optional[str] = None
+            while cur and cur not in visited_up:
+                visited_up.add(cur)
+                if cur not in all_items or survives[cur]:
+                    nearest_survivor = cur
+                    break
+                cur = _canonical_target_id(all_items[cur])
+            if nearest_survivor is not None and nearest_survivor != direct_parent:
+                reparent_target[mid] = nearest_survivor
+
+        # Strip agent_conclusion evidence owned by tombstoned descendants from
+        # surviving ancestors (unless still retained by a surviving descendant
+        # after its own dead-descendant stripping), so per-conversation merge
+        # evidence inherited from a removed merge cannot falsely keep a
+        # replacement or ancestor alive on a later delete.
+        dead_desc_cache: Dict[str, set[str]] = {}
+        visiting_dead: set[str] = set()
+
+        def _dead_desc_agent_ev(mid: str) -> set[str]:
+            if mid in dead_desc_cache:
+                return dead_desc_cache[mid]
+            if mid in visiting_dead:
+                return set()
+            visiting_dead.add(mid)
+            try:
+                descendants = _descendant_ids(mid)
+                tombstoned_desc = [d for d in descendants if d in authoritative_by_id and not survives[d]]
+                if not tombstoned_desc:
+                    dead_desc_cache[mid] = set()
+                    return set()
+                surviving_desc_ev_ids: set[str] = set()
+                for d in descendants:
+                    if not survives[d]:
+                        continue
+                    if d in authoritative_by_id:
+                        d_dead = _dead_desc_agent_ev(d)
+                        surviving_desc_ev_ids.update(
+                            ev.evidence_id
+                            for ev in evidence_by_id[d]
+                            if not _evidence_from_conversation(ev, conversation_id) and ev.evidence_id not in d_dead
+                        )
+                    else:
+                        surviving_desc_ev_ids.update(ev.evidence_id for ev in evidence_by_id[d])
+                dead_agent_ev_ids = {
+                    ev.evidence_id
+                    for d in tombstoned_desc
+                    for ev in evidence_by_id[d]
+                    if ev.source_type == "agent_conclusion" and ev.evidence_id not in surviving_desc_ev_ids
+                }
+                dead_desc_cache[mid] = dead_agent_ev_ids
+                return dead_agent_ev_ids
+            finally:
+                visiting_dead.discard(mid)
+
+        for mid in sorted(kept_ids | reactivated_source_ids):
+            dead_agent_ev_ids = _dead_desc_agent_ev(mid)
+            if dead_agent_ev_ids:
+                dead_desc_agent_ev_by_item[mid] = dead_agent_ev_ids
 
     reactivated_items: List[MemoryItem] = []
     reactivated_assertions: List[MemoryGraphAssertion] = []
@@ -2182,8 +2317,11 @@ def _replace_conversation_source_firestore_transaction(
     else:
         for memory_id in sorted(reactivated_non_source_ids | reactivated_source_ids):
             if memory_id in reactivated_source_ids:
+                dead_ev_ids = dead_desc_agent_ev_by_item.get(memory_id, set())
                 remaining_ev = [
-                    ev for ev in evidence_by_old_item[memory_id] if not _evidence_from_conversation(ev, conversation_id)
+                    ev
+                    for ev in evidence_by_old_item[memory_id]
+                    if not _evidence_from_conversation(ev, conversation_id) and ev.evidence_id not in dead_ev_ids
                 ]
                 reactivated, assertion = _reactivate_replacement_lineage_item(
                     item=authoritative_by_id[memory_id],
@@ -2219,8 +2357,11 @@ def _replace_conversation_source_firestore_transaction(
     strip_events: List[MemoryOutboxEvent] = []
     for memory_id in sorted(kept_ids):
         item = authoritative_by_id[memory_id]
+        dead_ev_ids = dead_desc_agent_ev_by_item.get(memory_id, set())
         remaining_ev = [
-            ev for ev in evidence_by_old_item[memory_id] if not _evidence_from_conversation(ev, conversation_id)
+            ev
+            for ev in evidence_by_old_item[memory_id]
+            if not _evidence_from_conversation(ev, conversation_id) and ev.evidence_id not in dead_ev_ids
         ]
         stripped = _strip_conversation_evidence_from_item(
             item,
@@ -2229,6 +2370,7 @@ def _replace_conversation_source_firestore_transaction(
             commit_id=replacement_control.head_commit_id,
             commit_sequence=replacement_control.commit_sequence,
             account_generation=replacement_control.account_generation,
+            reparent_to=reparent_target.get(memory_id),
         )
         stripped_items[memory_id] = stripped
         if stripped.status == MemoryItemStatus.active:
@@ -2274,6 +2416,20 @@ def _replace_conversation_source_firestore_transaction(
                 )
             )
 
+    reparented_items: Dict[str, MemoryItem] = {}
+    for memory_id in sorted(reparent_target):
+        if memory_id in authoritative_by_id:
+            continue
+        r_item, _ = authoritative_reactivation_by_id[memory_id]
+        reparented_items[memory_id] = _reparent_superseded_item(
+            r_item,
+            target_id=reparent_target[memory_id],
+            now=now,
+            commit_id=replacement_control.head_commit_id,
+            commit_sequence=replacement_control.commit_sequence,
+            account_generation=replacement_control.account_generation,
+        )
+
     protected_evidence_ids = (
         set(preserved_evidence_ids)
         | {ev.evidence_id for item in stripped_items.values() for ev in item.evidence}
@@ -2283,11 +2439,11 @@ def _replace_conversation_source_firestore_transaction(
     )
     for memory_id, item in authoritative_by_id.items():
         if memory_id in kept_ids or memory_id in reactivated_source_ids:
+            dead_ev_ids = dead_desc_agent_ev_by_item.get(memory_id, set())
             for evidence in evidence_by_old_item[memory_id]:
                 if (
-                    _evidence_from_conversation(evidence, conversation_id)
-                    and evidence.evidence_id not in protected_evidence_ids
-                ):
+                    _evidence_from_conversation(evidence, conversation_id) or evidence.evidence_id in dead_ev_ids
+                ) and evidence.evidence_id not in protected_evidence_ids:
                     tombstoned_evidence[evidence.evidence_id] = _privacy_tombstoned_evidence(
                         evidence,
                         scrub_source_identity=scrub_source_identity,
@@ -2338,6 +2494,7 @@ def _replace_conversation_source_firestore_transaction(
         committed_memory_item_ids=sorted(
             set(tombstoned_items)
             .union(stripped_items)
+            .union(reparented_items)
             .union(new_memory_ids)
             .union(item.memory_id for item in reactivated_items)
         ),
@@ -2359,7 +2516,7 @@ def _replace_conversation_source_firestore_transaction(
         new_evidence_count=sum(len(write.evidence) for write in writes),
         results=[replacement_apply_result, *results],
     )
-    mutation_count += len(stripped_items) + len(stripped_assertions)
+    mutation_count += len(stripped_items) + len(stripped_assertions) + len(reparented_items)
     mutation_count += 1  # committed replacement receipt
     if not writes:
         mutation_count += len(tombstoned_items)  # opaque anti-resurrection receipts
@@ -2378,6 +2535,8 @@ def _replace_conversation_source_firestore_transaction(
             evidence_ref = db_client.document(f"{collections.memory_evidence}/{evidence.evidence_id}")
             transaction.set(evidence_ref, firestore_data(evidence))
     for memory_id, item in stripped_items.items():
+        transaction.set(db_client.document(f"{collections.memory_items}/{memory_id}"), firestore_data(item))
+    for memory_id, item in reparented_items.items():
         transaction.set(db_client.document(f"{collections.memory_items}/{memory_id}"), firestore_data(item))
     for memory_id, assertion in stripped_assertions.items():
         transaction.set(

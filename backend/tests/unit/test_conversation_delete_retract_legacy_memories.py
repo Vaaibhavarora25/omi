@@ -457,7 +457,7 @@ def test_stale_unversioned_source_index_rebuilds_and_retracts_legacy_memory_id_r
     assert scans == 1
 
     rebuilt = db.docs[("users", UID, "memory_state", msi.DOC)]
-    assert rebuilt[msi.INDEXED_EPOCH_FIELD] == 0
+    assert rebuilt[msi.EPOCH_FIELD] == 0
     assert msi.source_key(CONV_ID) in rebuilt[msi.KEYS_FIELD].split(",")
     assert "keys" not in rebuilt
 
@@ -1369,7 +1369,11 @@ def test_two_step_merge_retraction_reactivates_intermediate_survivor_and_respect
     assert db_u.docs[f"users/{UID}/memory_evidence/ev-2s-c"]["source_state"] == "active"
     assert db_u.docs[f"users/{UID}/memory_items/mem-u"]["status"] == "active"
     assert db_u.docs[f"users/{UID}/memory_items/mem-b"]["status"] == "superseded"
+    assert db_u.docs[f"users/{UID}/memory_items/mem-b"]["superseded_by"] == "mem-u"
+    assert db_u.docs[f"users/{UID}/memory_items/mem-b"]["canonical_memory_id"] == "mem-u"
     assert db_u.docs[f"users/{UID}/memory_items/mem-c"]["status"] == "superseded"
+    assert db_u.docs[f"users/{UID}/memory_items/mem-c"]["superseded_by"] == "mem-u"
+    assert db_u.docs[f"users/{UID}/memory_items/mem-c"]["canonical_memory_id"] == "mem-u"
     assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db_u)] == [
         "user corrected fact"
     ]
@@ -1386,7 +1390,7 @@ def test_rolling_deploy_old_index_rebuild_does_not_skip_legacy_memory_id_scan(mo
     service.retract_conversation_memories(UID, "fresh-donor", claim_destructive_gate=False)
     index_path = ("users", UID, "memory_state", msi.DOC)
     assert db.docs[index_path]["epoch"] == 0
-    assert db.docs[index_path]["indexed_epoch_v2"] == 0
+    assert db.docs[index_path]["row_epoch"] == 0
 
     # Write a legacy memory_id-only row under fence so shared epoch advances to 2.
     with msi.fence(UID, db):
@@ -1404,7 +1408,7 @@ def test_rolling_deploy_old_index_rebuild_does_not_skip_legacy_memory_id_scan(mo
     # New code must ignore the v1 fields, scan again, and retract the legacy row.
     service.retract_conversation_memories(UID, CONV_ID, claim_destructive_gate=False)
     assert ("users", UID, "memories", "mem-legacy-conv") not in db.docs
-    assert db.docs[index_path]["indexed_epoch_v2"] == 2
+    assert db.docs[index_path]["row_epoch"] == 2
     assert "keys" not in db.docs[index_path]
 
 
@@ -1986,6 +1990,8 @@ def test_reopened_fact_and_typed_fact_merge_correction_preserve_user_work_on_del
     assert set(res_tm["retracted_memory_ids"]) == {"mem-tm-a", "mem-tm-merged"}
     assert db_typed.docs[f"users/{UID}/memory_items/mem-tm-corr"]["status"] == "active"
     assert db_typed.docs[f"users/{UID}/memory_items/mem-tm-typed"]["status"] == "superseded"
+    assert db_typed.docs[f"users/{UID}/memory_items/mem-tm-typed"]["superseded_by"] == "mem-tm-corr"
+    assert db_typed.docs[f"users/{UID}/memory_items/mem-tm-typed"]["canonical_memory_id"] == "mem-tm-corr"
     assert db_typed.docs[f"users/{UID}/memory_evidence/ev-tm-typed"]["source_state"] == "active"
     assert db_typed.docs[f"users/{UID}/memory_evidence/ev-tm-a"]["source_state"] == "tombstoned"
     assert db_typed.docs[f"users/{UID}/memory_items/mem-tm-merged"]["status"] == "tombstoned"
@@ -2397,52 +2403,138 @@ def test_nested_merge_surviving_replacement_and_reactivated_source_graph_plan(mo
         "Fact C",
     ]
 
-    # Merged (A + B -> M) replaced by active "Now has a cat" citing living C.
-    # Delete A -> active replacement stays (A stripped), M and A tombstoned, B stays superseded.
-    db2 = _wire_canonical_store(monkeypatch)
-    _seed_ledger_control(db2)
-    ev_a2 = _conv_evidence("ev-n2-a", CONV_ID)
-    ev_b2 = _conv_evidence("ev-n2-b", OTHER_CONV_ID)
-    ev_m2 = _agent_evidence("ev-n2-m", "chg-n2-1")
-    ev_c2 = _agent_evidence("ev-n2-c", "chg-n2-2", conversation_id=conv_c)
-    _seed_canonical(
-        db2,
-        [
-            _ledger_fact(
-                "mem-n2-a",
-                "Has a dog",
-                [ev_a2],
-                status=MemoryItemStatus.superseded,
-                superseded_by="mem-n2-m",
-                valid_to=NOW,
-            ),
-            _ledger_fact(
-                "mem-n2-b",
-                "Likes pets",
-                [ev_b2],
-                status=MemoryItemStatus.superseded,
-                superseded_by="mem-n2-m",
-                valid_to=NOW,
-            ),
-            _ledger_fact(
-                "mem-n2-m",
-                "Has a dog and likes pets",
-                [ev_m2, ev_a2, ev_b2],
-                status=MemoryItemStatus.superseded,
-                superseded_by="mem-n2-cat",
-                valid_to=NOW,
-            ),
-            _ledger_fact("mem-n2-cat", "Now has a cat", [ev_c2, ev_m2, ev_a2, ev_b2]),
-        ],
-        [ev_a2, ev_b2, ev_m2, ev_c2],
-    )
-    res2 = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db2)
-    assert set(res2["retracted_memory_ids"]) == {"mem-n2-a", "mem-n2-m"}
-    assert res2["reactivated_memory_ids"] == []
-    assert db2.docs[f"users/{UID}/memory_items/mem-n2-b"]["status"] == "superseded"
-    assert db2.docs[f"users/{UID}/memory_evidence/ev-n2-b"]["source_state"] == "active"
-    assert CONV_ID not in db2.docs[f"users/{UID}/memory_items/mem-n2-cat"]["source_ids"]
-    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2)] == ["Now has a cat"]
+    # Merged (A + B -> M) replaced by active "Now has a cat" citing living C,
+    # using review_memory_hygiene.py-style per-conversation agent_conclusion
+    # evidence on M (inherited by Cat). Verify ALL sequential delete orders
+    # with and without graph plans.
+    def _seed_merge_with_replacement(db, *, with_plan: bool) -> None:
+        ev_a2 = _conv_evidence("ev-n2-a", CONV_ID)
+        ev_b2 = _conv_evidence("ev-n2-b", OTHER_CONV_ID)
+        ev_m2_a = _agent_evidence("ev-n2-m-a", "chg-n2-1", conversation_id=CONV_ID)
+        ev_m2_b = _agent_evidence("ev-n2-m-b", "chg-n2-1", conversation_id=OTHER_CONV_ID)
+        ev_c2 = _agent_evidence("ev-n2-c", "chg-n2-2", conversation_id=conv_c)
+        _seed_canonical(
+            db,
+            [
+                _ledger_fact(
+                    "mem-n2-a",
+                    "Has a dog",
+                    [ev_a2],
+                    status=MemoryItemStatus.superseded,
+                    superseded_by="mem-n2-m",
+                    valid_to=NOW,
+                    with_graph_plan=with_plan,
+                    predicate="pet_a",
+                ),
+                _ledger_fact(
+                    "mem-n2-b",
+                    "Likes pets",
+                    [ev_b2],
+                    status=MemoryItemStatus.superseded,
+                    superseded_by="mem-n2-m",
+                    valid_to=NOW,
+                    with_graph_plan=with_plan,
+                    predicate="pet_pref",
+                ),
+                _ledger_fact(
+                    "mem-n2-m",
+                    "Has a dog and likes pets",
+                    [ev_m2_a, ev_m2_b, ev_a2, ev_b2],
+                    status=MemoryItemStatus.superseded,
+                    superseded_by="mem-n2-cat",
+                    valid_to=NOW,
+                    with_graph_plan=with_plan,
+                    predicate="pet_merged",
+                ),
+                _ledger_fact(
+                    "mem-n2-cat",
+                    "Now has a cat",
+                    [ev_c2, ev_m2_a, ev_m2_b, ev_a2, ev_b2],
+                    with_graph_plan=with_plan,
+                    graph_ready=with_plan,
+                    predicate="pet_cat",
+                ),
+            ],
+            [ev_a2, ev_b2, ev_m2_a, ev_m2_b, ev_c2],
+        )
+
+    for with_plan in (False, True):
+        # Order 1: A -> C -> B
+        db2 = _wire_canonical_store(monkeypatch)
+        _seed_ledger_control(db2)
+        _seed_merge_with_replacement(db2, with_plan=with_plan)
+        res2 = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db2)
+        assert set(res2["retracted_memory_ids"]) == {"mem-n2-a", "mem-n2-m"}
+        assert res2["reactivated_memory_ids"] == []
+        assert db2.docs[f"users/{UID}/memory_items/mem-n2-b"]["status"] == "superseded"
+        assert db2.docs[f"users/{UID}/memory_items/mem-n2-b"]["superseded_by"] == "mem-n2-cat"
+        assert db2.docs[f"users/{UID}/memory_items/mem-n2-b"]["canonical_memory_id"] == "mem-n2-cat"
+        assert db2.docs[f"users/{UID}/memory_evidence/ev-n2-b"]["source_state"] == "active"
+        assert db2.docs[f"users/{UID}/memory_evidence/ev-n2-m-a"]["source_state"] == "tombstoned"
+        assert db2.docs[f"users/{UID}/memory_evidence/ev-n2-m-b"]["source_state"] == "tombstoned"
+        cat_doc = db2.docs[f"users/{UID}/memory_items/mem-n2-cat"]
+        assert CONV_ID not in cat_doc["source_ids"]
+        assert [ev["evidence_id"] for ev in cat_doc["evidence"]] == ["ev-n2-c", "ev-n2-b"]
+        if with_plan:
+            cat_assertion = db2.docs[f"users/{UID}/memory_graph_assertions/mem-n2-cat"]
+            assert cat_doc["graph_assertion_id"] == cat_assertion["assertion_id"]
+            assert cat_assertion["evidence_ids"] == ["ev-n2-b", "ev-n2-c"]
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2)] == ["Now has a cat"]
+
+        res2_c = canonical_adapter.retract_conversation_sourced_memories(UID, conv_c, db_client=db2)
+        assert res2_c["retracted_memory_ids"] == ["mem-n2-cat"]
+        assert res2_c["reactivated_memory_ids"] == ["mem-n2-b"]
+        b_doc = db2.docs[f"users/{UID}/memory_items/mem-n2-b"]
+        assert b_doc["status"] == "active"
+        assert b_doc["valid_to"] is None
+        assert b_doc["graph_ready"] is with_plan
+        if with_plan:
+            b_assertion = db2.docs[f"users/{UID}/memory_graph_assertions/mem-n2-b"]
+            assert b_doc["graph_assertion_id"] == b_assertion["assertion_id"]
+            assert b_assertion["evidence_ids"] == ["ev-n2-b"]
+        else:
+            assert f"users/{UID}/memory_graph_assertions/mem-n2-b" not in db2.docs
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2)] == ["Likes pets"]
+
+        res2_b = canonical_adapter.retract_conversation_sourced_memories(UID, OTHER_CONV_ID, db_client=db2)
+        assert res2_b["retracted_memory_ids"] == ["mem-n2-b"]
+        assert canonical_adapter.read_canonical_memories(UID, db_client=db2) == []
+
+        # Order 2: C -> A -> B
+        db2_cab = _wire_canonical_store(monkeypatch)
+        _seed_ledger_control(db2_cab)
+        _seed_merge_with_replacement(db2_cab, with_plan=with_plan)
+        res_c = canonical_adapter.retract_conversation_sourced_memories(UID, conv_c, db_client=db2_cab)
+        assert res_c["retracted_memory_ids"] == ["mem-n2-cat"]
+        assert res_c["reactivated_memory_ids"] == ["mem-n2-m"]
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2_cab)] == [
+            "Has a dog and likes pets"
+        ]
+        res_a = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db2_cab)
+        assert set(res_a["retracted_memory_ids"]) == {"mem-n2-a", "mem-n2-m"}
+        assert res_a["reactivated_memory_ids"] == ["mem-n2-b"]
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2_cab)] == ["Likes pets"]
+        canonical_adapter.retract_conversation_sourced_memories(UID, OTHER_CONV_ID, db_client=db2_cab)
+        assert canonical_adapter.read_canonical_memories(UID, db_client=db2_cab) == []
+
+        # Order 3: B -> C -> A
+        db2_bca = _wire_canonical_store(monkeypatch)
+        _seed_ledger_control(db2_bca)
+        _seed_merge_with_replacement(db2_bca, with_plan=with_plan)
+        res_b = canonical_adapter.retract_conversation_sourced_memories(UID, OTHER_CONV_ID, db_client=db2_bca)
+        assert set(res_b["retracted_memory_ids"]) == {"mem-n2-b", "mem-n2-m"}
+        assert res_b["reactivated_memory_ids"] == []
+        assert db2_bca.docs[f"users/{UID}/memory_items/mem-n2-a"]["superseded_by"] == "mem-n2-cat"
+        assert db2_bca.docs[f"users/{UID}/memory_items/mem-n2-a"]["canonical_memory_id"] == "mem-n2-cat"
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2_bca)] == [
+            "Now has a cat"
+        ]
+        res_c2 = canonical_adapter.retract_conversation_sourced_memories(UID, conv_c, db_client=db2_bca)
+        assert res_c2["retracted_memory_ids"] == ["mem-n2-cat"]
+        assert res_c2["reactivated_memory_ids"] == ["mem-n2-a"]
+        assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db2_bca)] == ["Has a dog"]
+        canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db2_bca)
+        assert canonical_adapter.read_canonical_memories(UID, db_client=db2_bca) == []
 
     # Reactivated source with graph_plan (Acme A+C replaced by Globex citing only A) plus merged original D.
     db3 = _wire_canonical_store(monkeypatch)
@@ -2486,3 +2578,417 @@ def test_nested_merge_surviving_replacement_and_reactivated_source_graph_plan(mo
     assert acme3["graph_assertion_id"] == acme3_assertion["assertion_id"]
     assert acme3_assertion["evidence_ids"] == ["ev-n3-c"]
     assert db3.docs[f"users/{UID}/memory_items/mem-n3-loc"]["graph_ready"] is False
+
+
+def test_multi_child_reparenting_under_multi_source_replacement_preserves_survivor(monkeypatch):
+    monkeypatch.setenv("MEMORY_MODE", "write")
+    conv_c = "conv-live-c"
+    conv_d = "conv-live-d"
+    conv_e = "conv-live-e"
+
+    # (A + B -> M1) + D -> M2 -> Cat (citing living C and living E)
+    db = _wire_canonical_store(monkeypatch)
+    _seed_ledger_control(db)
+    ev_a = _conv_evidence("ev-mc-a", CONV_ID)
+    ev_b = _conv_evidence("ev-mc-b", OTHER_CONV_ID)
+    ev_d = _conv_evidence("ev-mc-d", conv_d)
+    ev_m1_a = _agent_evidence("ev-mc-m1-a", "chg-mc-1", conversation_id=CONV_ID)
+    ev_m1_b = _agent_evidence("ev-mc-m1-b", "chg-mc-1", conversation_id=OTHER_CONV_ID)
+    ev_m2_a = _agent_evidence("ev-mc-m2-a", "chg-mc-2", conversation_id=CONV_ID)
+    ev_m2_b = _agent_evidence("ev-mc-m2-b", "chg-mc-2", conversation_id=OTHER_CONV_ID)
+    ev_m2_d = _agent_evidence("ev-mc-m2-d", "chg-mc-2", conversation_id=conv_d)
+    ev_c = _agent_evidence("ev-mc-c", "chg-mc-3", conversation_id=conv_c)
+    ev_e = _agent_evidence("ev-mc-e", "chg-mc-3", conversation_id=conv_e)
+    _seed_canonical(
+        db,
+        [
+            _ledger_fact(
+                "mem-mc-a",
+                "Fact A",
+                [ev_a],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mc-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mc-b",
+                "Fact B",
+                [ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mc-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mc-m1",
+                "Fact A and B",
+                [ev_m1_a, ev_m1_b, ev_a, ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mc-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mc-d",
+                "Fact D",
+                [ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mc-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mc-m2",
+                "Fact A, B, and D",
+                [ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mc-cat",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mc-cat",
+                "Now has a cat",
+                [ev_c, ev_e, ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+            ),
+        ],
+        [ev_a, ev_b, ev_d, ev_m1_a, ev_m1_b, ev_m2_a, ev_m2_b, ev_m2_d, ev_c, ev_e],
+    )
+
+    # Delete A: M1, M2, A tombstoned; B and D both re-parented to Cat; Cat stays active.
+    res_a = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db)
+    assert set(res_a["retracted_memory_ids"]) == {"mem-mc-a", "mem-mc-m1", "mem-mc-m2"}
+    assert res_a["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-mc-b"]["superseded_by"] == "mem-mc-cat"
+    assert db.docs[f"users/{UID}/memory_items/mem-mc-d"]["superseded_by"] == "mem-mc-cat"
+    cat = db.docs[f"users/{UID}/memory_items/mem-mc-cat"]
+    assert {ev["evidence_id"] for ev in cat["evidence"]} == {"ev-mc-c", "ev-mc-e", "ev-mc-b", "ev-mc-d"}
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == ["Now has a cat"]
+
+    # Delete C: Cat still has its own living evidence E, so having 2 re-parented non-C children must not kill it.
+    res_c = canonical_adapter.retract_conversation_sourced_memories(UID, conv_c, db_client=db)
+    assert res_c["retracted_memory_ids"] == []
+    assert res_c["reactivated_memory_ids"] == []
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == ["Now has a cat"]
+
+    # Delete E: Cat goes, and both B and D reactivate.
+    res_e = canonical_adapter.retract_conversation_sourced_memories(UID, conv_e, db_client=db)
+    assert res_e["retracted_memory_ids"] == ["mem-mc-cat"]
+    assert set(res_e["reactivated_memory_ids"]) == {"mem-mc-b", "mem-mc-d"}
+    assert sorted(m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)) == [
+        "Fact B",
+        "Fact D",
+    ]
+
+
+def test_deleting_reparented_child_preserves_independent_replacement_and_later_restores_sibling(monkeypatch):
+    monkeypatch.setenv("MEMORY_MODE", "write")
+    conv_c = "conv-live-c"
+    conv_d = "conv-live-d"
+
+    # (A + B -> M1) + D -> M2 -> Cat (conv C)
+    db = _wire_canonical_store(monkeypatch)
+    _seed_ledger_control(db)
+    ev_a = _conv_evidence("ev-rc-a", CONV_ID)
+    ev_b = _conv_evidence("ev-rc-b", OTHER_CONV_ID)
+    ev_d = _conv_evidence("ev-rc-d", conv_d)
+    ev_m1_a = _agent_evidence("ev-rc-m1-a", "chg-rc-1", conversation_id=CONV_ID)
+    ev_m1_b = _agent_evidence("ev-rc-m1-b", "chg-rc-1", conversation_id=OTHER_CONV_ID)
+    ev_m2_a = _agent_evidence("ev-rc-m2-a", "chg-rc-2", conversation_id=CONV_ID)
+    ev_m2_b = _agent_evidence("ev-rc-m2-b", "chg-rc-2", conversation_id=OTHER_CONV_ID)
+    ev_m2_d = _agent_evidence("ev-rc-m2-d", "chg-rc-2", conversation_id=conv_d)
+    ev_c = _agent_evidence("ev-rc-c", "chg-rc-3", conversation_id=conv_c)
+    _seed_canonical(
+        db,
+        [
+            _ledger_fact(
+                "mem-rc-a",
+                "Fact A",
+                [ev_a],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-rc-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-rc-b",
+                "Fact B",
+                [ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-rc-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-rc-m1",
+                "Fact A and B",
+                [ev_m1_a, ev_m1_b, ev_a, ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-rc-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-rc-d",
+                "Fact D",
+                [ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-rc-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-rc-m2",
+                "Fact A, B, and D",
+                [ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-rc-cat",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-rc-cat",
+                "Now has a cat",
+                [ev_c, ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+            ),
+        ],
+        [ev_a, ev_b, ev_d, ev_m1_a, ev_m1_b, ev_m2_a, ev_m2_b, ev_m2_d, ev_c],
+    )
+
+    # Delete A: A, M1, M2 tombstoned; B and D re-parented to Cat; Cat stays active.
+    res_a = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db)
+    assert set(res_a["retracted_memory_ids"]) == {"mem-rc-a", "mem-rc-m1", "mem-rc-m2"}
+    assert res_a["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-rc-b"]["superseded_by"] == "mem-rc-cat"
+    assert db.docs[f"users/{UID}/memory_items/mem-rc-d"]["superseded_by"] == "mem-rc-cat"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-rc-cat"]["evidence"]} == {
+        "ev-rc-c",
+        "ev-rc-b",
+        "ev-rc-d",
+    }
+
+    # Delete B (a re-parented child while C and D remain alive): Cat stays active and strips ev-rc-b.
+    res_b = canonical_adapter.retract_conversation_sourced_memories(UID, OTHER_CONV_ID, db_client=db)
+    assert res_b["retracted_memory_ids"] == ["mem-rc-b"]
+    assert res_b["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-rc-cat"]["status"] == "active"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-rc-cat"]["evidence"]} == {
+        "ev-rc-c",
+        "ev-rc-d",
+    }
+    assert db.docs[f"users/{UID}/memory_items/mem-rc-d"]["status"] == "superseded"
+    assert db.docs[f"users/{UID}/memory_items/mem-rc-d"]["superseded_by"] == "mem-rc-cat"
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == ["Now has a cat"]
+
+    # Delete C: Cat is tombstoned and D reactivates.
+    res_c = canonical_adapter.retract_conversation_sourced_memories(UID, conv_c, db_client=db)
+    assert res_c["retracted_memory_ids"] == ["mem-rc-cat"]
+    assert res_c["reactivated_memory_ids"] == ["mem-rc-d"]
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == ["Fact D"]
+
+    # Delete D: D is tombstoned and nothing remains.
+    res_d = canonical_adapter.retract_conversation_sourced_memories(UID, conv_d, db_client=db)
+    assert res_d["retracted_memory_ids"] == ["mem-rc-d"]
+    assert res_d["reactivated_memory_ids"] == []
+    assert canonical_adapter.read_canonical_memories(UID, db_client=db) == []
+
+
+def test_deleting_reparented_child_preserves_user_evidenced_replacement(monkeypatch):
+    monkeypatch.setenv("MEMORY_MODE", "write")
+    conv_d = "conv-live-d"
+
+    # (A + B -> M1) + D -> M2 -> U (direct user evidence, user_asserted=False)
+    db = _wire_canonical_store(monkeypatch)
+    _seed_ledger_control(db)
+    ev_a = _conv_evidence("ev-mu-a", CONV_ID)
+    ev_b = _conv_evidence("ev-mu-b", OTHER_CONV_ID)
+    ev_d = _conv_evidence("ev-mu-d", conv_d)
+    ev_m1_a = _agent_evidence("ev-mu-m1-a", "chg-mu-1", conversation_id=CONV_ID)
+    ev_m1_b = _agent_evidence("ev-mu-m1-b", "chg-mu-1", conversation_id=OTHER_CONV_ID)
+    ev_m2_a = _agent_evidence("ev-mu-m2-a", "chg-mu-2", conversation_id=CONV_ID)
+    ev_m2_b = _agent_evidence("ev-mu-m2-b", "chg-mu-2", conversation_id=OTHER_CONV_ID)
+    ev_m2_d = _agent_evidence("ev-mu-m2-d", "chg-mu-2", conversation_id=conv_d)
+    ev_user = MemoryEvidence(
+        evidence_id="ev-mu-user",
+        source_type="explicit_user_statement",
+        source_id="mem-mu-u",
+        source_version="v1",
+        artifact_preservation=ArtifactPreservationState.not_applicable,
+    )
+    _seed_canonical(
+        db,
+        [
+            _ledger_fact(
+                "mem-mu-a",
+                "Fact A",
+                [ev_a],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mu-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mu-b",
+                "Fact B",
+                [ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mu-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mu-m1",
+                "Fact A and B",
+                [ev_m1_a, ev_m1_b, ev_a, ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mu-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mu-d",
+                "Fact D",
+                [ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mu-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mu-m2",
+                "Fact A, B, and D",
+                [ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-mu-u",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-mu-u",
+                "User replacement fact",
+                [ev_user, ev_m2_a, ev_m2_b, ev_m2_d, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+                user_asserted=False,
+            ),
+        ],
+        [ev_a, ev_b, ev_d, ev_m1_a, ev_m1_b, ev_m2_a, ev_m2_b, ev_m2_d, ev_user],
+    )
+
+    # Delete A: A, M1, M2 tombstoned; B and D re-parented to U; U stays active.
+    res_a = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db)
+    assert set(res_a["retracted_memory_ids"]) == {"mem-mu-a", "mem-mu-m1", "mem-mu-m2"}
+    assert res_a["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-b"]["superseded_by"] == "mem-mu-u"
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-d"]["superseded_by"] == "mem-mu-u"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-mu-u"]["evidence"]} == {
+        "ev-mu-user",
+        "ev-mu-b",
+        "ev-mu-d",
+    }
+
+    # Delete B: B tombstoned; U stays active and D stays superseded under U.
+    res_b = canonical_adapter.retract_conversation_sourced_memories(UID, OTHER_CONV_ID, db_client=db)
+    assert res_b["retracted_memory_ids"] == ["mem-mu-b"]
+    assert res_b["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-u"]["status"] == "active"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-mu-u"]["evidence"]} == {
+        "ev-mu-user",
+        "ev-mu-d",
+    }
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-d"]["status"] == "superseded"
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-d"]["superseded_by"] == "mem-mu-u"
+
+    # Delete D: D tombstoned; U stays active with only its direct user evidence.
+    res_d = canonical_adapter.retract_conversation_sourced_memories(UID, conv_d, db_client=db)
+    assert res_d["retracted_memory_ids"] == ["mem-mu-d"]
+    assert res_d["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-mu-u"]["status"] == "active"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-mu-u"]["evidence"]} == {"ev-mu-user"}
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == [
+        "User replacement fact"
+    ]
+
+
+def test_merge_over_surviving_replacement_survives_older_source_delete(monkeypatch):
+    monkeypatch.setenv("MEMORY_MODE", "write")
+    conv_d = "conv-live-d"
+    conv_e = "conv-live-e"
+
+    # (A + B -> M1 -> S (conv E)) + D (conv D) -> M2
+    db = _wire_canonical_store(monkeypatch)
+    _seed_ledger_control(db)
+    ev_a = _conv_evidence("ev-ms-a", CONV_ID)
+    ev_b = _conv_evidence("ev-ms-b", OTHER_CONV_ID)
+    ev_m1_a = _agent_evidence("ev-ms-m1-a", "chg-ms-1", conversation_id=CONV_ID)
+    ev_m1_b = _agent_evidence("ev-ms-m1-b", "chg-ms-1", conversation_id=OTHER_CONV_ID)
+    ev_s_e = _agent_evidence("ev-ms-s-e", "chg-ms-2", conversation_id=conv_e)
+    ev_d = _conv_evidence("ev-ms-d", conv_d)
+    ev_m2_e = _agent_evidence("ev-ms-m2-e", "chg-ms-3", conversation_id=conv_e)
+    ev_m2_d = _agent_evidence("ev-ms-m2-d", "chg-ms-3", conversation_id=conv_d)
+    _seed_canonical(
+        db,
+        [
+            _ledger_fact(
+                "mem-ms-a",
+                "Fact A",
+                [ev_a],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-ms-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-ms-b",
+                "Fact B",
+                [ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-ms-m1",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-ms-m1",
+                "Fact A and B",
+                [ev_m1_a, ev_m1_b, ev_a, ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-ms-s",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-ms-s",
+                "Now has a cat",
+                [ev_s_e, ev_m1_a, ev_m1_b, ev_a, ev_b],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-ms-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-ms-d",
+                "Fact D",
+                [ev_d],
+                status=MemoryItemStatus.superseded,
+                superseded_by="mem-ms-m2",
+                valid_to=NOW,
+            ),
+            _ledger_fact(
+                "mem-ms-m2",
+                "Has a cat and lives in Austin",
+                [ev_m2_e, ev_m2_d, ev_s_e, ev_m1_a, ev_m1_b, ev_a, ev_b, ev_d],
+            ),
+        ],
+        [ev_a, ev_b, ev_m1_a, ev_m1_b, ev_s_e, ev_d, ev_m2_e, ev_m2_d],
+    )
+
+    # Delete A: A and M1 tombstoned; B re-parented to S; both S and M2 survive stripped.
+    res_a = canonical_adapter.retract_conversation_sourced_memories(UID, CONV_ID, db_client=db)
+    assert set(res_a["retracted_memory_ids"]) == {"mem-ms-a", "mem-ms-m1"}
+    assert res_a["reactivated_memory_ids"] == []
+    assert db.docs[f"users/{UID}/memory_items/mem-ms-b"]["superseded_by"] == "mem-ms-s"
+    assert db.docs[f"users/{UID}/memory_items/mem-ms-s"]["status"] == "superseded"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-ms-s"]["evidence"]} == {
+        "ev-ms-s-e",
+        "ev-ms-b",
+    }
+    assert db.docs[f"users/{UID}/memory_items/mem-ms-m2"]["status"] == "active"
+    assert {ev["evidence_id"] for ev in db.docs[f"users/{UID}/memory_items/mem-ms-m2"]["evidence"]} == {
+        "ev-ms-m2-e",
+        "ev-ms-m2-d",
+        "ev-ms-s-e",
+        "ev-ms-b",
+        "ev-ms-d",
+    }
+    assert [m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)] == [
+        "Has a cat and lives in Austin"
+    ]
+
+    # Delete E: M2 and S tombstoned; both B and D reactivate.
+    res_e = canonical_adapter.retract_conversation_sourced_memories(UID, conv_e, db_client=db)
+    assert set(res_e["retracted_memory_ids"]) == {"mem-ms-m2", "mem-ms-s"}
+    assert set(res_e["reactivated_memory_ids"]) == {"mem-ms-b", "mem-ms-d"}
+    assert sorted(m.content for m in canonical_adapter.read_canonical_memories(UID, db_client=db)) == [
+        "Fact B",
+        "Fact D",
+    ]
